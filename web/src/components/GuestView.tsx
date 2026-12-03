@@ -38,6 +38,7 @@ import {
   type HostStatusMessage,
   type StreamCallMetadata,
 } from '../lib/peerConfig';
+import { createBoostedMic, type BoostedMicHandle } from '../lib/micBoost';
 
 interface Ripple {
   id: number;
@@ -66,6 +67,7 @@ export function GuestView({ roomId }: GuestViewProps) {
   const [micMuted, setMicMuted] = useState(false);
   const [micError, setMicError] = useState<string | null>(null);
   const [voiceVolume, setVoiceVolume] = useState(1);
+  const [micGain, setMicGain] = useState(1);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [pillCollapsed, setPillCollapsed] = useState(false);
@@ -82,6 +84,7 @@ export function GuestView({ roomId }: GuestViewProps) {
   const outgoingVoiceCallRef = useRef<MediaConnection | null>(null);
   const incomingVoiceCallRef = useRef<MediaConnection | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const micHandleRef = useRef<BoostedMicHandle | null>(null);
 
   const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -124,6 +127,10 @@ export function GuestView({ roomId }: GuestViewProps) {
       voiceAudioRef.current.volume = voiceVolume;
     }
   }, [voiceVolume]);
+
+  useEffect(() => {
+    micHandleRef.current?.setGain(micGain);
+  }, [micGain]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -340,7 +347,11 @@ export function GuestView({ roomId }: GuestViewProps) {
         incomingVoiceCallRef.current.close();
         incomingVoiceCallRef.current = null;
       }
-      if (micStreamRef.current) {
+      if (micHandleRef.current) {
+        micHandleRef.current.cleanup();
+        micHandleRef.current = null;
+        micStreamRef.current = null;
+      } else if (micStreamRef.current) {
         micStreamRef.current.getTracks().forEach((t) => t.stop());
         micStreamRef.current = null;
       }
@@ -357,14 +368,12 @@ export function GuestView({ roomId }: GuestViewProps) {
 
     if (!micJoined) {
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
-        });
-        micStreamRef.current = stream;
+        if (micHandleRef.current) {
+          micHandleRef.current.cleanup();
+        }
+        const handle = await createBoostedMic(micGain);
+        micHandleRef.current = handle;
+        micStreamRef.current = handle.stream;
         setMicJoined(true);
         setMicMuted(false);
 
@@ -373,7 +382,7 @@ export function GuestView({ roomId }: GuestViewProps) {
           if (outgoingVoiceCallRef.current) {
             outgoingVoiceCallRef.current.close();
           }
-          outgoingVoiceCallRef.current = peer.call(getHostPeerId(roomId), stream, {
+          outgoingVoiceCallRef.current = peer.call(getHostPeerId(roomId), handle.stream, {
             metadata: { type: 'voice' } satisfies StreamCallMetadata,
           });
         }
@@ -383,12 +392,9 @@ export function GuestView({ roomId }: GuestViewProps) {
       return;
     }
 
-    const stream = micStreamRef.current;
-    if (!stream) return;
+    if (!micHandleRef.current) return;
     const nextMuted = !micMuted;
-    stream.getAudioTracks().forEach((track) => {
-      track.enabled = !nextMuted;
-    });
+    micHandleRef.current.setMuted(nextMuted);
     setMicMuted(nextMuted);
   };
 
@@ -766,23 +772,43 @@ export function GuestView({ roomId }: GuestViewProps) {
               </button>
             </form>
 
-            {/* Voice Volume Slider */}
-            <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-[#09090B] px-3.5 py-2.5">
-              <Volume2 className="h-4 w-4 shrink-0 text-zinc-400" />
-              <span className="shrink-0 text-xs text-zinc-400">Voice</span>
-              <input
-                type="range"
-                min={0}
-                max={1}
-                step={0.05}
-                value={voiceVolume}
-                onChange={(e) => setVoiceVolume(Number(e.target.value))}
-                aria-label="Host voice volume"
-                className="h-1.5 w-full cursor-pointer accent-white"
-              />
-              <span className="w-9 text-right font-mono text-xs text-zinc-300">
-                {Math.round(voiceVolume * 100)}%
-              </span>
+            {/* Voice Volume & Mic Intensity Sliders */}
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-[#09090B] px-3.5 py-2.5">
+                <Volume2 className="h-4 w-4 shrink-0 text-zinc-400" />
+                <span className="shrink-0 text-xs text-zinc-400">Host Vol</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={voiceVolume}
+                  onChange={(e) => setVoiceVolume(Number(e.target.value))}
+                  aria-label="Host voice volume"
+                  className="h-1.5 w-full cursor-pointer accent-white"
+                />
+                <span className="w-10 text-right font-mono text-xs text-zinc-300">
+                  {Math.round(voiceVolume * 100)}%
+                </span>
+              </div>
+
+              <div className="flex items-center gap-3 rounded-xl border border-white/10 bg-[#09090B] px-3.5 py-2.5">
+                <Mic className="h-4 w-4 shrink-0 text-zinc-400" />
+                <span className="shrink-0 text-xs text-zinc-400">Mic Boost</span>
+                <input
+                  type="range"
+                  min={0.5}
+                  max={4}
+                  step={0.25}
+                  value={micGain}
+                  onChange={(e) => setMicGain(Number(e.target.value))}
+                  aria-label="Mobile microphone intensity"
+                  className="h-1.5 w-full cursor-pointer accent-white"
+                />
+                <span className="w-10 text-right font-mono text-xs text-zinc-300">
+                  {Math.round(micGain * 100)}%
+                </span>
+              </div>
             </div>
           </div>
         </div>

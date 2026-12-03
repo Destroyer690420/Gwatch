@@ -17,7 +17,9 @@ import {
   Terminal,
   Unlock,
   Users,
+  Volume2,
 } from 'lucide-react';
+import { createBoostedMic, type BoostedMicHandle } from '../lib/micBoost';
 import {
   BRIDGE_URL,
   exitDocumentFullscreen,
@@ -58,6 +60,8 @@ export function HostView() {
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [voiceError, setVoiceError] = useState<string | null>(null);
   const [guestVoiceConnected, setGuestVoiceConnected] = useState(false);
+  const [micGain, setMicGain] = useState(1);
+  const [guestVolume, setGuestVolume] = useState(1);
 
   const [guestConnected, setGuestConnected] = useState(false);
   const [controlsLocked, setControlsLocked] = useState(false);
@@ -77,6 +81,7 @@ export function HostView() {
   const theaterHudTimerRef = useRef<number | null>(null);
 
   const voiceStreamRef = useRef<MediaStream | null>(null);
+  const micHandleRef = useRef<BoostedMicHandle | null>(null);
   const outgoingVoiceCallRef = useRef<MediaConnection | null>(null);
   const incomingVoiceCallRef = useRef<MediaConnection | null>(null);
   const remoteAudioRef = useRef<HTMLAudioElement | null>(null);
@@ -91,6 +96,16 @@ export function HostView() {
   useEffect(() => {
     controlsLockedRef.current = controlsLocked;
   }, [controlsLocked]);
+
+  useEffect(() => {
+    micHandleRef.current?.setGain(micGain);
+  }, [micGain]);
+
+  useEffect(() => {
+    if (remoteAudioRef.current) {
+      remoteAudioRef.current.volume = guestVolume;
+    }
+  }, [guestVolume]);
 
   const appendLog = useCallback((label: string, status: CommandLogEntry['status']) => {
     const time = new Date().toLocaleTimeString([], {
@@ -413,7 +428,11 @@ export function HostView() {
         screenStreamRef.current.getTracks().forEach((t) => t.stop());
         screenStreamRef.current = null;
       }
-      if (voiceStreamRef.current) {
+      if (micHandleRef.current) {
+        micHandleRef.current.cleanup();
+        micHandleRef.current = null;
+        voiceStreamRef.current = null;
+      } else if (voiceStreamRef.current) {
         voiceStreamRef.current.getTracks().forEach((t) => t.stop());
         voiceStreamRef.current = null;
       }
@@ -516,10 +535,11 @@ export function HostView() {
       outgoingVoiceCallRef.current.close();
       outgoingVoiceCallRef.current = null;
     }
-    if (voiceStreamRef.current) {
-      voiceStreamRef.current.getTracks().forEach((t) => t.stop());
-      voiceStreamRef.current = null;
+    if (micHandleRef.current) {
+      micHandleRef.current.cleanup();
+      micHandleRef.current = null;
     }
+    voiceStreamRef.current = null;
     setVoiceActive(false);
     setVoiceMuted(false);
   }, []);
@@ -527,19 +547,17 @@ export function HostView() {
   const startVoiceChat = async () => {
     setVoiceError(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      voiceStreamRef.current = stream;
+      if (micHandleRef.current) {
+        micHandleRef.current.cleanup();
+      }
+      const handle = await createBoostedMic(micGain);
+      micHandleRef.current = handle;
+      voiceStreamRef.current = handle.stream;
       setVoiceActive(true);
       setVoiceMuted(false);
 
       if (guestPeerIdRef.current) {
-        callGuestWithVoice(guestPeerIdRef.current, stream);
+        callGuestWithVoice(guestPeerIdRef.current, handle.stream);
       }
     } catch (err) {
       setVoiceError(err instanceof Error ? err.message : 'Microphone access failed.');
@@ -547,12 +565,9 @@ export function HostView() {
   };
 
   const toggleVoiceMute = () => {
-    const stream = voiceStreamRef.current;
-    if (!stream) return;
+    if (!micHandleRef.current) return;
     const nextMuted = !voiceMuted;
-    stream.getAudioTracks().forEach((track) => {
-      track.enabled = !nextMuted;
-    });
+    micHandleRef.current.setMuted(nextMuted);
     setVoiceMuted(nextMuted);
   };
 
@@ -753,6 +768,54 @@ export function HostView() {
                 <p className="mt-3 text-xs text-red-300">{screenError || voiceError}</p>
               )}
 
+              {/* Voice Intensity & Guest Volume Sliders */}
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <div className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#09090B] px-3 py-2">
+                  <Mic className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <span className="shrink-0 text-xs text-zinc-400">Mic Intensity</span>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={4}
+                    step={0.25}
+                    value={micGain}
+                    onChange={(e) => setMicGain(Number(e.target.value))}
+                    aria-label="PC microphone intensity"
+                    className="h-1.5 w-full cursor-pointer accent-white"
+                  />
+                  <span className="w-10 text-right font-mono text-xs text-zinc-200">
+                    {Math.round(micGain * 100)}%
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2.5 rounded-xl border border-white/10 bg-[#09090B] px-3 py-2">
+                  <Volume2 className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+                  <span className="shrink-0 text-xs text-zinc-400">Guest Vol</span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={guestVolume}
+                    onChange={(e) => setGuestVolume(Number(e.target.value))}
+                    aria-label="Guest voice volume"
+                    className="h-1.5 w-full cursor-pointer accent-white"
+                  />
+                  <span className="w-10 text-right font-mono text-xs text-zinc-200">
+                    {Math.round(guestVolume * 100)}%
+                  </span>
+                </div>
+              </div>
+
+              <p className="mt-3 rounded-xl border border-white/10 bg-[#09090B] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
+                <span className="font-medium text-zinc-200">Want zero top Chrome banner?</span> Chrome
+                always pins &ldquo;Sharing &hellip; to this tab&rdquo; on tab captures. To eliminate it
+                completely: drag <code className="text-zinc-300">cinejoy.pk</code> into its own Chrome
+                window, press <code className="text-zinc-300">F11</code>, pick{' '}
+                <span className="text-zinc-200">Window</span> instead of Chrome Tab in the share picker,
+                and click <span className="text-zinc-200">Hide</span> on the floating bottom bar.
+              </p>
+
               <div className="mt-4 overflow-hidden rounded-xl border border-white/10 bg-black">
                 <div
                   ref={theaterContainerRef}
@@ -813,18 +876,34 @@ export function HostView() {
                       }`}
                     >
                       {voiceActive && (
-                        <button
-                          type="button"
-                          onClick={toggleVoiceMute}
-                          className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium ${
-                            voiceMuted
-                              ? 'bg-amber-500/20 text-amber-200'
-                              : 'bg-emerald-500/20 text-emerald-200'
-                          }`}
-                        >
-                          {voiceMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                          {voiceMuted ? 'Muted' : 'Mic Live'}
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={toggleVoiceMute}
+                            className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium ${
+                              voiceMuted
+                                ? 'bg-amber-500/20 text-amber-200'
+                                : 'bg-emerald-500/20 text-emerald-200'
+                            }`}
+                          >
+                            {voiceMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                            {voiceMuted ? 'Muted' : 'Mic Live'}
+                          </button>
+                          <div className="flex h-8 items-center gap-1.5 rounded-full bg-white/5 px-2.5 text-[11px] text-zinc-300">
+                            <span>Mic</span>
+                            <input
+                              type="range"
+                              min={0.5}
+                              max={4}
+                              step={0.25}
+                              value={micGain}
+                              onChange={(e) => setMicGain(Number(e.target.value))}
+                              aria-label="PC microphone intensity"
+                              className="h-1 w-16 cursor-pointer accent-white"
+                            />
+                            <span className="w-8 text-right font-mono">{Math.round(micGain * 100)}%</span>
+                          </div>
+                        </>
                       )}
                       <button
                         type="button"
