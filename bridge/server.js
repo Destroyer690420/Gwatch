@@ -6,6 +6,7 @@ import {
   fetchChromeTargets,
   filterControllableTabs,
   sessionManager,
+  subscribeTabHotkey,
 } from './cdpClient.js';
 
 const HOST = '127.0.0.1';
@@ -58,6 +59,46 @@ app.post('/control', async (req, res) => {
     res.json(result);
   } catch (err) {
     handleRouteError(res, err);
+  }
+});
+
+app.get('/hotkey-events', async (req, res) => {
+  const tabId = typeof req.query.tabId === 'string' ? req.query.tabId : '';
+  if (!tabId) {
+    res.status(400).json({ ok: false, error: 'Missing tabId query param.', code: 'INVALID_TAB_ID' });
+    return;
+  }
+
+  let unsubscribe = null;
+  let keepAlive = null;
+
+  try {
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    unsubscribe = await subscribeTabHotkey(tabId, (payload) => {
+      res.write(`data: ${JSON.stringify({ type: payload || 'toggle-mic' })}\n\n`);
+    });
+
+    res.write(': connected\n\n');
+    keepAlive = setInterval(() => {
+      res.write(': keepalive\n\n');
+    }, 20000);
+
+    req.on('close', () => {
+      if (keepAlive) clearInterval(keepAlive);
+      if (unsubscribe) unsubscribe();
+    });
+  } catch (err) {
+    if (keepAlive) clearInterval(keepAlive);
+    if (unsubscribe) unsubscribe();
+    if (!res.headersSent) {
+      handleRouteError(res, err);
+    } else {
+      res.end();
+    }
   }
 });
 

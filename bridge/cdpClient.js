@@ -103,6 +103,7 @@ class TabCdpSession {
     this.ws = null;
     this.nextId = 1;
     this.pending = new Map();
+    this.bindingListeners = new Set();
     this.connectPromise = null;
   }
 
@@ -139,6 +140,17 @@ class TabCdpSession {
               rej(new BridgeError(msg.error.message || 'CDP command failed', 502, 'CDP_ERROR'));
             } else {
               res(msg.result || {});
+            }
+          } else if (
+            msg.method === 'Runtime.bindingCalled' &&
+            msg.params?.name === '__gwatchHotkey'
+          ) {
+            for (const listener of this.bindingListeners) {
+              try {
+                listener(msg.params.payload);
+              } catch {
+                // Ignore listener callback errors
+              }
             }
           }
         } catch {
@@ -196,6 +208,7 @@ class TabCdpSession {
       entry.reject(reasonError || new BridgeError('Session disposed.', 410, 'CDP_DISCONNECTED'));
     }
     this.pending.clear();
+    this.bindingListeners.clear();
 
     if (this.ws) {
       try {
@@ -430,4 +443,42 @@ export async function executeTabControl({ tabId, action, payload = {} }) {
     }
     throw err;
   }
+}
+
+const HOTKEY_INJECT_SCRIPT = `(() => {
+  if (window.__gwatchHotkeyAttached) return;
+  window.__gwatchHotkeyAttached = true;
+  window.addEventListener('keydown', (e) => {
+    if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key !== 'd' && e.key !== 'D') return;
+    const el = document.activeElement;
+    if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)) return;
+    if (typeof window.__gwatchHotkey === 'function') {
+      window.__gwatchHotkey('toggle-mic');
+    }
+  }, true);
+})();`;
+
+export async function subscribeTabHotkey(tabId, onEvent) {
+  if (!tabId || typeof tabId !== 'string') {
+    throw new BridgeError('Missing or invalid tabId.', 400, 'INVALID_TAB_ID');
+  }
+
+  const session = await sessionManager.getSession(tabId);
+  await session.send('Runtime.enable');
+  await session.send('Runtime.addBinding', { name: '__gwatchHotkey' });
+  await session.send('Runtime.evaluate', { expression: HOTKEY_INJECT_SCRIPT });
+  await session.send('Page.enable').catch(() => {});
+  await session
+    .send('Page.addScriptToEvaluateOnNewDocument', { source: HOTKEY_INJECT_SCRIPT })
+    .catch(() => {});
+
+  const listener = (payload) => {
+    onEvent(payload);
+  };
+  session.bindingListeners.add(listener);
+
+  return () => {
+    session.bindingListeners.delete(listener);
+  };
 }

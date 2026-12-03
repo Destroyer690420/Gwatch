@@ -91,6 +91,8 @@ export function HostView() {
 
   const selectedTabIdRef = useRef(selectedTabId);
   const controlsLockedRef = useRef(controlsLocked);
+  const voiceActiveRef = useRef(voiceActive);
+  const voiceMutedRef = useRef(voiceMuted);
 
   useEffect(() => {
     selectedTabIdRef.current = selectedTabId;
@@ -99,6 +101,14 @@ export function HostView() {
   useEffect(() => {
     controlsLockedRef.current = controlsLocked;
   }, [controlsLocked]);
+
+  useEffect(() => {
+    voiceActiveRef.current = voiceActive;
+  }, [voiceActive]);
+
+  useEffect(() => {
+    voiceMutedRef.current = voiceMuted;
+  }, [voiceMuted]);
 
   useEffect(() => {
     micHandleRef.current?.setGain(micGain);
@@ -274,6 +284,7 @@ export function HostView() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === 'd' || e.key === 'D') return; // Handled by global Mic hotkey
       if (!selectedTabIdRef.current) return;
 
       const specialKeys = [' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Backspace', 'f', 'F', 'm', 'k'];
@@ -556,7 +567,7 @@ export function HostView() {
     setGateOpen(false);
   }, []);
 
-  const startVoiceChat = async () => {
+  const startVoiceChat = useCallback(async () => {
     setVoiceError(null);
     try {
       if (micHandleRef.current) {
@@ -580,14 +591,79 @@ export function HostView() {
     } catch (err) {
       setVoiceError(err instanceof Error ? err.message : 'Microphone access failed.');
     }
-  };
+  }, [micGain, noiseFilter, gateThresholdDb, callGuestWithVoice]);
 
-  const toggleVoiceMute = () => {
+  const toggleVoiceMute = useCallback(() => {
     if (!micHandleRef.current) return;
-    const nextMuted = !voiceMuted;
+    const nextMuted = !voiceMutedRef.current;
     micHandleRef.current.setMuted(nextMuted);
     setVoiceMuted(nextMuted);
-  };
+  }, []);
+
+  const toggleOrStartMic = useCallback(async () => {
+    if (!voiceActiveRef.current) {
+      await startVoiceChat();
+      return;
+    }
+    toggleVoiceMute();
+  }, [startVoiceChat, toggleVoiceMute]);
+
+  // Global 'D' key shortcut on Host page & Theater Fullscreen to open/close mic
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key !== 'd' && e.key !== 'D') return;
+
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active &&
+        (active.tagName === 'INPUT' ||
+          active.tagName === 'TEXTAREA' ||
+          active.tagName === 'SELECT' ||
+          active.isContentEditable)
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      void toggleOrStartMic();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toggleOrStartMic]);
+
+  // Also listen for 'D' hotkey events forwarded from the target cinejoy.pk tab via bridge SSE
+  useEffect(() => {
+    if (bridgeStatus !== 'connected' || !selectedTabId) return;
+
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource(
+        `${BRIDGE_URL}/hotkey-events?tabId=${encodeURIComponent(selectedTabId)}`
+      );
+      es.onmessage = (event) => {
+        try {
+          const data = JSON.parse(event.data);
+          if (data?.type === 'toggle-mic') {
+            void toggleOrStartMic();
+          }
+        } catch {
+          // Ignore malformed SSE payloads
+        }
+      };
+      es.onerror = () => {
+        // Close silently if an older bridge without /hotkey-events is running
+        es?.close();
+      };
+    } catch {
+      // Ignore EventSource construction errors
+    }
+
+    return () => {
+      es?.close();
+    };
+  }, [bridgeStatus, selectedTabId, toggleOrStartMic]);
 
   const inviteUrl = `${window.location.origin}/?room=${roomId}`;
 
@@ -753,7 +829,7 @@ export function HostView() {
                     className="inline-flex items-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-4 py-2.5 text-sm font-medium text-zinc-100 transition hover:bg-zinc-800"
                   >
                     <Mic className="h-4 w-4" />
-                    Enable Voice Mic
+                    Enable Voice Mic (D)
                   </button>
                 ) : (
                   <>
@@ -767,7 +843,7 @@ export function HostView() {
                       }`}
                     >
                       {voiceMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-                      {voiceMuted ? 'Mic Muted' : 'Mic Live'}
+                      {voiceMuted ? 'Mic Muted (D)' : 'Mic Live (D)'}
                     </button>
                     <button
                       type="button"
@@ -951,7 +1027,7 @@ export function HostView() {
                             }`}
                           >
                             {voiceMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
-                            {voiceMuted ? 'Muted' : 'Mic Live'}
+                            {voiceMuted ? 'Muted (D)' : 'Mic Live (D)'}
                           </button>
                           <div className="flex h-8 items-center gap-1.5 rounded-full bg-white/5 px-2.5 text-[11px] text-zinc-300">
                             <span>Mic</span>
