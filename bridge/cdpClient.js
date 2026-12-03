@@ -104,6 +104,7 @@ class TabCdpSession {
     this.nextId = 1;
     this.pending = new Map();
     this.bindingListeners = new Set();
+    this.eventListeners = new Set();
     this.connectPromise = null;
   }
 
@@ -152,6 +153,14 @@ class TabCdpSession {
                 // Ignore listener callback errors
               }
             }
+          } else if (msg.method) {
+            for (const listener of this.eventListeners) {
+              try {
+                listener(msg);
+              } catch {
+                // Ignore event listener errors
+              }
+            }
           }
         } catch {
           // Ignore malformed CDP event frames
@@ -176,7 +185,7 @@ class TabCdpSession {
     return this.connectPromise;
   }
 
-  async send(method, params = {}) {
+  async send(method, params = {}, sessionId = undefined) {
     await this.ensureConnected();
 
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -193,7 +202,8 @@ class TabCdpSession {
       this.pending.set(id, { resolve, reject, timer });
 
       try {
-        this.ws.send(JSON.stringify({ id, method, params }));
+        const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
+        this.ws.send(JSON.stringify(payload));
       } catch (err) {
         clearTimeout(timer);
         this.pending.delete(id);
@@ -209,6 +219,7 @@ class TabCdpSession {
     }
     this.pending.clear();
     this.bindingListeners.clear();
+    this.eventListeners.clear();
 
     if (this.ws) {
       try {
@@ -465,20 +476,61 @@ export async function subscribeTabHotkey(tabId, onEvent) {
   }
 
   const session = await sessionManager.getSession(tabId);
-  await session.send('Runtime.enable');
-  await session.send('Runtime.addBinding', { name: '__gwatchHotkey' });
-  await session.send('Runtime.evaluate', { expression: HOTKEY_INJECT_SCRIPT });
-  await session.send('Page.enable').catch(() => {});
+
+  const attachToTargetContext = async (targetSessionId) => {
+    await session.send('Runtime.enable', {}, targetSessionId).catch(() => {});
+    await session.send('Runtime.addBinding', { name: '__gwatchHotkey' }, targetSessionId).catch(() => {});
+    await session
+      .send('Runtime.evaluate', { expression: HOTKEY_INJECT_SCRIPT }, targetSessionId)
+      .catch(() => {});
+    await session.send('Page.enable', {}, targetSessionId).catch(() => {});
+    await session
+      .send(
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source: HOTKEY_INJECT_SCRIPT },
+        targetSessionId
+      )
+      .catch(() => {});
+  };
+
+  const onCdpEvent = (msg) => {
+    if (msg.method === 'Runtime.executionContextCreated') {
+      const ctx = msg.params?.context;
+      if (ctx && ctx.id && ctx.auxData?.isDefault !== false) {
+        void session
+          .send(
+            'Runtime.evaluate',
+            { expression: HOTKEY_INJECT_SCRIPT, contextId: ctx.id },
+            msg.sessionId
+          )
+          .catch(() => {});
+      }
+    } else if (msg.method === 'Target.attachedToTarget' && msg.params?.sessionId) {
+      void attachToTargetContext(msg.params.sessionId);
+    }
+  };
+
+  session.eventListeners.add(onCdpEvent);
+  await attachToTargetContext(undefined);
   await session
-    .send('Page.addScriptToEvaluateOnNewDocument', { source: HOTKEY_INJECT_SCRIPT })
+    .send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: false,
+      flatten: true,
+    })
     .catch(() => {});
 
+  let lastTriggerAt = 0;
   const listener = (payload) => {
+    const now = Date.now();
+    if (now - lastTriggerAt < 80) return;
+    lastTriggerAt = now;
     onEvent(payload);
   };
   session.bindingListeners.add(listener);
 
   return () => {
     session.bindingListeners.delete(listener);
+    session.eventListeners.delete(onCdpEvent);
   };
 }
