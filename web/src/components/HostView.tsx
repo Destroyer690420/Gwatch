@@ -63,7 +63,7 @@ export function HostView() {
   const [micGain, setMicGain] = useState(1);
   const [guestVolume, setGuestVolume] = useState(1);
   const [noiseFilter, setNoiseFilter] = useState(true);
-  const [gateThresholdDb, setGateThresholdDb] = useState(-45);
+  const [gateThresholdDb, setGateThresholdDb] = useState(-52);
   const [gateOpen, setGateOpen] = useState(false);
 
   const [guestConnected, setGuestConnected] = useState(false);
@@ -856,7 +856,7 @@ export function HostView() {
                     <span className="shrink-0 text-[11px] text-zinc-400">Gate</span>
                     <input
                       type="range"
-                      min={-60}
+                      min={-65}
                       max={-25}
                       step={1}
                       value={gateThresholdDb}
