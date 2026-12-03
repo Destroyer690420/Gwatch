@@ -62,6 +62,9 @@ export function HostView() {
   const [guestVoiceConnected, setGuestVoiceConnected] = useState(false);
   const [micGain, setMicGain] = useState(1);
   const [guestVolume, setGuestVolume] = useState(1);
+  const [noiseFilter, setNoiseFilter] = useState(true);
+  const [gateThresholdDb, setGateThresholdDb] = useState(-45);
+  const [gateOpen, setGateOpen] = useState(false);
 
   const [guestConnected, setGuestConnected] = useState(false);
   const [controlsLocked, setControlsLocked] = useState(false);
@@ -100,6 +103,14 @@ export function HostView() {
   useEffect(() => {
     micHandleRef.current?.setGain(micGain);
   }, [micGain]);
+
+  useEffect(() => {
+    micHandleRef.current?.setNoiseFilter(noiseFilter);
+  }, [noiseFilter]);
+
+  useEffect(() => {
+    micHandleRef.current?.setGateThresholdDb(gateThresholdDb);
+  }, [gateThresholdDb]);
 
   useEffect(() => {
     if (remoteAudioRef.current) {
@@ -542,6 +553,7 @@ export function HostView() {
     voiceStreamRef.current = null;
     setVoiceActive(false);
     setVoiceMuted(false);
+    setGateOpen(false);
   }, []);
 
   const startVoiceChat = async () => {
@@ -550,7 +562,13 @@ export function HostView() {
       if (micHandleRef.current) {
         micHandleRef.current.cleanup();
       }
-      const handle = await createBoostedMic(micGain);
+      const handle = await createBoostedMic({
+        initialGain: micGain,
+        noiseFilter,
+        gateThresholdDb,
+        autoGainControl: !noiseFilter,
+        onGateStateChange: setGateOpen,
+      });
       micHandleRef.current = handle;
       voiceStreamRef.current = handle.stream;
       setVoiceActive(true);
@@ -805,6 +823,52 @@ export function HostView() {
                     {Math.round(guestVolume * 100)}%
                   </span>
                 </div>
+              </div>
+
+              {/* White-Noise Filter & Voice Gate */}
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#09090B] px-3 py-2.5">
+                <button
+                  type="button"
+                  onClick={() => setNoiseFilter((v) => !v)}
+                  className="flex items-center gap-2 text-xs font-medium text-zinc-200"
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      !noiseFilter
+                        ? 'bg-zinc-600'
+                        : voiceActive && gateOpen && !voiceMuted
+                        ? 'bg-emerald-400'
+                        : 'bg-sky-400'
+                    }`}
+                  />
+                  <span>
+                    White-Noise Filter: {noiseFilter ? 'ON' : 'OFF'}
+                    {noiseFilter && voiceActive && !voiceMuted
+                      ? gateOpen
+                        ? ' (Speaking)'
+                        : ' (Silencing noise)'
+                      : ''}
+                  </span>
+                </button>
+
+                {noiseFilter && (
+                  <div className="flex flex-1 items-center gap-2 sm:max-w-[260px]">
+                    <span className="shrink-0 text-[11px] text-zinc-400">Gate</span>
+                    <input
+                      type="range"
+                      min={-60}
+                      max={-25}
+                      step={1}
+                      value={gateThresholdDb}
+                      onChange={(e) => setGateThresholdDb(Number(e.target.value))}
+                      aria-label="Noise gate threshold in dB"
+                      className="h-1.5 w-full cursor-pointer accent-white"
+                    />
+                    <span className="w-12 text-right font-mono text-[11px] text-zinc-300">
+                      {gateThresholdDb}dB
+                    </span>
+                  </div>
+                )}
               </div>
 
               <p className="mt-3 rounded-xl border border-white/10 bg-[#09090B] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
