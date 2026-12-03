@@ -65,6 +65,7 @@ export function HostView() {
   const [noiseFilter, setNoiseFilter] = useState(true);
   const [gateThresholdDb, setGateThresholdDb] = useState(-52);
   const [gateOpen, setGateOpen] = useState(false);
+  const [hotkeyBridgeReady, setHotkeyBridgeReady] = useState(false);
 
   const [guestConnected, setGuestConnected] = useState(false);
   const [controlsLocked, setControlsLocked] = useState(false);
@@ -608,6 +609,11 @@ export function HostView() {
     toggleVoiceMute();
   }, [startVoiceChat, toggleVoiceMute]);
 
+  const toggleOrStartMicRef = useRef(toggleOrStartMic);
+  useEffect(() => {
+    toggleOrStartMicRef.current = toggleOrStartMic;
+  }, [toggleOrStartMic]);
+
   // Global 'D' key shortcut on Host page & Theater Fullscreen to open/close mic
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -626,44 +632,66 @@ export function HostView() {
       }
 
       e.preventDefault();
-      void toggleOrStartMic();
+      void toggleOrStartMicRef.current();
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [toggleOrStartMic]);
+  }, []);
 
-  // Also listen for 'D' hotkey events forwarded from the target cinejoy.pk tab via bridge SSE
+  // Listen for 'D' hotkey events forwarded from the target cinejoy.pk tab via bridge SSE
   useEffect(() => {
-    if (bridgeStatus !== 'connected' || !selectedTabId) return;
-
-    let es: EventSource | null = null;
-    try {
-      es = new EventSource(
-        `${BRIDGE_URL}/hotkey-events?tabId=${encodeURIComponent(selectedTabId)}`
-      );
-      es.onmessage = (event) => {
-        try {
-          const data = JSON.parse(event.data);
-          if (data?.type === 'toggle-mic') {
-            void toggleOrStartMic();
-          }
-        } catch {
-          // Ignore malformed SSE payloads
-        }
-      };
-      es.onerror = () => {
-        // Close silently if an older bridge without /hotkey-events is running
-        es?.close();
-      };
-    } catch {
-      // Ignore EventSource construction errors
+    if (bridgeStatus !== 'connected' || !selectedTabId) {
+      setHotkeyBridgeReady(false);
+      return;
     }
 
+    let disposed = false;
+    let es: EventSource | null = null;
+    let retryTimer: number | null = null;
+
+    const connectSse = () => {
+      if (disposed) return;
+      try {
+        es = new EventSource(
+          `${BRIDGE_URL}/hotkey-events?tabId=${encodeURIComponent(selectedTabId)}`
+        );
+        es.onopen = () => {
+          if (!disposed) setHotkeyBridgeReady(true);
+        };
+        es.onmessage = (event) => {
+          if (!disposed) setHotkeyBridgeReady(true);
+          try {
+            const data = JSON.parse(event.data);
+            if (data?.type === 'toggle-mic') {
+              void toggleOrStartMicRef.current();
+            }
+          } catch {
+            // Ignore malformed SSE payloads
+          }
+        };
+        es.onerror = () => {
+          if (disposed) return;
+          setHotkeyBridgeReady(false);
+          es?.close();
+          es = null;
+          if (retryTimer !== null) window.clearTimeout(retryTimer);
+          retryTimer = window.setTimeout(connectSse, 4000);
+        };
+      } catch {
+        if (!disposed) setHotkeyBridgeReady(false);
+      }
+    };
+
+    connectSse();
+
     return () => {
+      disposed = true;
+      setHotkeyBridgeReady(false);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
       es?.close();
     };
-  }, [bridgeStatus, selectedTabId, toggleOrStartMic]);
+  }, [bridgeStatus, selectedTabId]);
 
   const inviteUrl = `${window.location.origin}/?room=${roomId}`;
 
@@ -946,6 +974,21 @@ export function HostView() {
                   </div>
                 )}
               </div>
+
+              {bridgeStatus === 'connected' && selectedTabId && (
+                <div className="mt-2 flex items-center gap-2 px-1 text-[11px]">
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      hotkeyBridgeReady ? 'bg-emerald-400' : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className={hotkeyBridgeReady ? 'text-zinc-400' : 'text-amber-300'}>
+                    {hotkeyBridgeReady
+                      ? 'Press D anywhere (including inside cinejoy.pk) to open/close mic'
+                      : 'Restart local bridge (npm start) to enable D hotkey inside cinejoy.pk'}
+                  </span>
+                </div>
+              )}
 
               <p className="mt-3 rounded-xl border border-white/10 bg-[#09090B] px-3 py-2 text-[11px] leading-relaxed text-zinc-400">
                 <span className="font-medium text-zinc-200">Want zero top Chrome banner?</span> Chrome
