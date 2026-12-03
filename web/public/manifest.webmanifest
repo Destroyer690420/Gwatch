@@ -1,0 +1,8 @@
+{
+  "name": "Gwatch",
+  "short_name": "Gwatch",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#09090B",
+  "theme_color": "#09090B"
+}
