@@ -1,13 +1,15 @@
 import type { DataConnection, MediaConnection } from 'peerjs';
 import Peer from 'peerjs';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type WheelEvent as ReactWheelEvent } from 'react';
 import {
   Check,
   Copy,
   Link2,
   Lock,
+  Maximize2,
   Mic,
   MicOff,
+  Minimize2,
   Monitor,
   MonitorOff,
   PhoneOff,
@@ -18,9 +20,13 @@ import {
 } from 'lucide-react';
 import {
   BRIDGE_URL,
+  exitDocumentFullscreen,
   generateRoomId,
+  getFullscreenElement,
   getHostPeerId,
+  mapClientPointToVideoNorm,
   PEER_CONFIG,
+  requestElementFullscreen,
   type ChromeTab,
   type ControlCommand,
   type HostStatusMessage,
@@ -57,6 +63,8 @@ export function HostView() {
   const [controlsLocked, setControlsLocked] = useState(false);
   const [copied, setCopied] = useState(false);
   const [commandLog, setCommandLog] = useState<CommandLogEntry[]>([]);
+  const [isTheaterFullscreen, setIsTheaterFullscreen] = useState(false);
+  const [theaterHudFaded, setTheaterHudFaded] = useState(false);
 
   const peerRef = useRef<Peer | null>(null);
   const dataConnRef = useRef<DataConnection | null>(null);
@@ -65,6 +73,8 @@ export function HostView() {
   const screenStreamRef = useRef<MediaStream | null>(null);
   const screenCallRef = useRef<MediaConnection | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
+  const theaterContainerRef = useRef<HTMLDivElement | null>(null);
+  const theaterHudTimerRef = useRef<number | null>(null);
 
   const voiceStreamRef = useRef<MediaStream | null>(null);
   const outgoingVoiceCallRef = useRef<MediaConnection | null>(null);
@@ -158,8 +168,8 @@ export function HostView() {
   }, []);
 
   const relayControlToBridge = useCallback(
-    async (cmd: ControlCommand) => {
-      if (controlsLockedRef.current) {
+    async (cmd: ControlCommand, bypassGuestLock = false) => {
+      if (!bypassGuestLock && controlsLockedRef.current) {
         appendLog(`${cmd.action} (locked)`, 'blocked');
         return;
       }
@@ -200,6 +210,62 @@ export function HostView() {
     },
     [appendLog]
   );
+
+  const resetTheaterHudTimer = useCallback(() => {
+    setTheaterHudFaded(false);
+    if (theaterHudTimerRef.current !== null) {
+      window.clearTimeout(theaterHudTimerRef.current);
+    }
+    theaterHudTimerRef.current = window.setTimeout(() => {
+      setTheaterHudFaded(true);
+    }, 3000);
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const active = getFullscreenElement() === theaterContainerRef.current;
+      setIsTheaterFullscreen(active);
+      if (active) {
+        resetTheaterHudTimer();
+      } else if (theaterHudTimerRef.current !== null) {
+        window.clearTimeout(theaterHudTimerRef.current);
+      }
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+      if (theaterHudTimerRef.current !== null) {
+        window.clearTimeout(theaterHudTimerRef.current);
+      }
+    };
+  }, [resetTheaterHudTimer]);
+
+  // Forward keyboard shortcuts while PC Theater Fullscreen is active
+  useEffect(() => {
+    if (!isTheaterFullscreen) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!selectedTabIdRef.current) return;
+
+      const specialKeys = [' ', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Enter', 'Backspace', 'f', 'F', 'm', 'k'];
+      if (specialKeys.includes(e.key)) {
+        e.preventDefault();
+        void relayControlToBridge(
+          { action: 'key', payload: { key: e.key, code: e.code, keyCode: e.keyCode } },
+          true
+        );
+      } else if (e.key.length === 1) {
+        e.preventDefault();
+        void relayControlToBridge({ action: 'type', payload: { text: e.key } }, true);
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [isTheaterFullscreen, relayControlToBridge]);
 
   // Initialize PeerJS Host with 4-digit Room ID
   useEffect(() => {
@@ -407,10 +473,12 @@ export function HostView() {
   const startScreenShare = async () => {
     setScreenError(null);
     try {
-      const stream = await navigator.mediaDevices.getDisplayMedia({
+      const displayOptions = {
         video: { frameRate: 30 },
         audio: true,
-      });
+        windowAudio: 'window',
+      } as DisplayMediaStreamOptions;
+      const stream = await navigator.mediaDevices.getDisplayMedia(displayOptions);
 
       if (screenStreamRef.current) {
         screenStreamRef.current.getTracks().forEach((t) => t.stop());
@@ -686,7 +754,43 @@ export function HostView() {
               )}
 
               <div className="mt-4 overflow-hidden rounded-xl border border-white/10 bg-black">
-                <div className="relative aspect-video w-full">
+                <div
+                  ref={theaterContainerRef}
+                  onMouseMove={() => {
+                    if (isTheaterFullscreen) resetTheaterHudTimer();
+                  }}
+                  onClick={(e: ReactMouseEvent<HTMLDivElement>) => {
+                    if (!isTheaterFullscreen || !selectedTabIdRef.current) return;
+                    const coords = mapClientPointToVideoNorm(
+                      previewVideoRef.current,
+                      e.clientX,
+                      e.clientY
+                    );
+                    if (coords) {
+                      void relayControlToBridge({ action: 'click', payload: coords }, true);
+                    }
+                  }}
+                  onWheel={(e: ReactWheelEvent<HTMLDivElement>) => {
+                    if (!isTheaterFullscreen || !selectedTabIdRef.current) return;
+                    const coords = mapClientPointToVideoNorm(
+                      previewVideoRef.current,
+                      e.clientX,
+                      e.clientY
+                    );
+                    void relayControlToBridge(
+                      {
+                        action: 'scroll',
+                        payload: { deltaY: Math.round(e.deltaY), ...(coords || {}) },
+                      },
+                      true
+                    );
+                  }}
+                  className={
+                    isTheaterFullscreen
+                      ? 'relative h-screen w-screen bg-black'
+                      : 'relative aspect-video w-full bg-black'
+                  }
+                >
                   <video
                     ref={previewVideoRef}
                     autoPlay
@@ -700,20 +804,73 @@ export function HostView() {
                       <span className="text-xs">No tab stream active</span>
                     </div>
                   )}
+
+                  {isTheaterFullscreen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className={`fixed right-4 top-4 z-50 flex items-center gap-1.5 rounded-full border border-white/15 bg-black/70 p-1.5 backdrop-blur-md transition-opacity duration-300 ${
+                        theaterHudFaded ? 'opacity-15 hover:opacity-100' : 'opacity-100'
+                      }`}
+                    >
+                      {voiceActive && (
+                        <button
+                          type="button"
+                          onClick={toggleVoiceMute}
+                          className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium ${
+                            voiceMuted
+                              ? 'bg-amber-500/20 text-amber-200'
+                              : 'bg-emerald-500/20 text-emerald-200'
+                          }`}
+                        >
+                          {voiceMuted ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                          {voiceMuted ? 'Muted' : 'Mic Live'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setControlsLocked((v) => !v)}
+                        title={controlsLocked ? 'Unlock Guest Controls' : 'Lock Guest Controls'}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-medium text-zinc-200 hover:bg-white/10"
+                      >
+                        {controlsLocked ? <Lock className="h-3.5 w-3.5 text-amber-300" /> : <Unlock className="h-3.5 w-3.5" />}
+                        <span>{controlsLocked ? 'Guest Locked' : 'Guest Unlocked'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void exitDocumentFullscreen()}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-full bg-white px-3 text-xs font-medium text-zinc-950 hover:bg-zinc-200"
+                      >
+                        <Minimize2 className="h-3.5 w-3.5" />
+                        Exit Fullscreen
+                      </button>
+                    </div>
+                  )}
                 </div>
-                <div className="flex items-center justify-between border-t border-white/10 bg-[#09090B] px-3 py-2 text-xs text-zinc-400">
-                  <span>
-                    Tab audio:{' '}
-                    <span className={screenHasAudio ? 'text-emerald-400' : 'text-zinc-500'}>
-                      {screenActive ? (screenHasAudio ? 'Captured' : 'Not shared') : 'Idle'}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/10 bg-[#09090B] px-3 py-2 text-xs text-zinc-400">
+                  <div className="flex items-center gap-4">
+                    <span>
+                      Tab audio:{' '}
+                      <span className={screenHasAudio ? 'text-emerald-400' : 'text-zinc-500'}>
+                        {screenActive ? (screenHasAudio ? 'Captured' : 'Not shared') : 'Idle'}
+                      </span>
                     </span>
-                  </span>
-                  <span>
-                    Guest mic:{' '}
-                    <span className={guestVoiceConnected ? 'text-emerald-400' : 'text-zinc-500'}>
-                      {guestVoiceConnected ? 'Receiving' : 'Idle'}
+                    <span>
+                      Guest mic:{' '}
+                      <span className={guestVoiceConnected ? 'text-emerald-400' : 'text-zinc-500'}>
+                        {guestVoiceConnected ? 'Receiving' : 'Idle'}
+                      </span>
                     </span>
-                  </span>
+                  </div>
+                  {screenActive && (
+                    <button
+                      type="button"
+                      onClick={() => void requestElementFullscreen(theaterContainerRef.current)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#141417] px-2.5 py-1 text-xs font-medium text-white transition hover:bg-zinc-800"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" />
+                      Watch Fullscreen (No Banner)
+                    </button>
+                  )}
                 </div>
               </div>
             </section>

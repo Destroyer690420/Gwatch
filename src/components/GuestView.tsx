@@ -11,10 +11,12 @@ import {
 import {
   ChevronRight,
   CornerDownLeft,
+  Expand,
   Lock,
   Maximize,
   Mic,
   MicOff,
+  Minimize2,
   Pause,
   Play,
   RotateCcw,
@@ -23,10 +25,15 @@ import {
   SlidersHorizontal,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import {
+  exitDocumentFullscreen,
+  getFullscreenElement,
   getHostPeerId,
+  mapClientPointToVideoNorm,
   PEER_CONFIG,
+  requestElementFullscreen,
   type ControlCommand,
   type HostStatusMessage,
   type StreamCallMetadata,
@@ -66,6 +73,8 @@ export function GuestView({ roomId }: GuestViewProps) {
   const [textInput, setTextInput] = useState('');
   const [ripples, setRipples] = useState<Ripple[]>([]);
   const [isPlayingIndicator, setIsPlayingIndicator] = useState(true);
+  const [isPhoneFullscreen, setIsPhoneFullscreen] = useState(false);
+  const [fullscreenPromptDismissed, setFullscreenPromptDismissed] = useState(false);
 
   const peerRef = useRef<Peer | null>(null);
   const dataConnRef = useRef<DataConnection | null>(null);
@@ -74,6 +83,7 @@ export function GuestView({ roomId }: GuestViewProps) {
   const incomingVoiceCallRef = useRef<MediaConnection | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
 
+  const stageContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const voiceAudioRef = useRef<HTMLAudioElement | null>(null);
   const inactivityTimerRef = useRef<number | null>(null);
@@ -114,6 +124,43 @@ export function GuestView({ roomId }: GuestViewProps) {
       voiceAudioRef.current.volume = voiceVolume;
     }
   }, [voiceVolume]);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsPhoneFullscreen(Boolean(getFullscreenElement()));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  const enterPhoneFullscreen = useCallback(async () => {
+    resetInactivityTimer();
+    const entered = await requestElementFullscreen(stageContainerRef.current);
+    if (!entered) {
+      // Fallback for iOS Safari where container fullscreen is unsupported
+      const iosVideo = videoRef.current as
+        | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+        | null;
+      try {
+        iosVideo?.webkitEnterFullscreen?.();
+      } catch {
+        // Ignore if native fullscreen fallback is unavailable
+      }
+    }
+  }, [resetInactivityTimer]);
+
+  const togglePhoneFullscreen = useCallback(async () => {
+    resetInactivityTimer();
+    if (getFullscreenElement()) {
+      await exitDocumentFullscreen();
+    } else {
+      await enterPhoneFullscreen();
+    }
+  }, [enterPhoneFullscreen, resetInactivityTimer]);
 
   const sendCommand = useCallback(
     (command: ControlCommand) => {
@@ -167,7 +214,8 @@ export function GuestView({ roomId }: GuestViewProps) {
       }
     }
     setNeedsAudioUnlock(false);
-  }, [resetInactivityTimer]);
+    void enterPhoneFullscreen();
+  }, [enterPhoneFullscreen, resetInactivityTimer]);
 
   const connectToHost = useCallback(() => {
     const existingPeer = peerRef.current;
@@ -352,44 +400,6 @@ export function GuestView({ roomId }: GuestViewProps) {
     }, 460);
   }, []);
 
-  const mapClientPointToVideoNorm = (clientX: number, clientY: number) => {
-    const video = videoRef.current;
-    if (!video || !video.videoWidth || !video.videoHeight) return null;
-
-    const rect = video.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-
-    const elementAspect = rect.width / rect.height;
-    const videoAspect = video.videoWidth / video.videoHeight;
-
-    let renderWidth = rect.width;
-    let renderHeight = rect.height;
-    let offsetX = 0;
-    let offsetY = 0;
-
-    if (videoAspect > elementAspect) {
-      renderWidth = rect.width;
-      renderHeight = rect.width / videoAspect;
-      offsetY = (rect.height - renderHeight) / 2;
-    } else {
-      renderHeight = rect.height;
-      renderWidth = rect.height * videoAspect;
-      offsetX = (rect.width - renderWidth) / 2;
-    }
-
-    const relX = clientX - rect.left - offsetX;
-    const relY = clientY - rect.top - offsetY;
-
-    if (relX < 0 || relX > renderWidth || relY < 0 || relY > renderHeight) {
-      return null;
-    }
-
-    return {
-      xNorm: Math.min(1, Math.max(0, relX / renderWidth)),
-      yNorm: Math.min(1, Math.max(0, relY / renderHeight)),
-    };
-  };
-
   const handleStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
     resetInactivityTimer();
     pointerStartRef.current = { x: e.clientX, y: e.clientY, time: Date.now() };
@@ -407,7 +417,7 @@ export function GuestView({ roomId }: GuestViewProps) {
 
     // Treat vertical drag as scroll on the remote Chrome tab
     if (dist > 24 && Math.abs(dy) > Math.abs(dx)) {
-      const coords = mapClientPointToVideoNorm(e.clientX, e.clientY);
+      const coords = mapClientPointToVideoNorm(videoRef.current, e.clientX, e.clientY);
       sendCommand({
         action: 'scroll',
         payload: {
@@ -420,7 +430,7 @@ export function GuestView({ roomId }: GuestViewProps) {
 
     if (dist > 12) return;
 
-    const coords = mapClientPointToVideoNorm(e.clientX, e.clientY);
+    const coords = mapClientPointToVideoNorm(videoRef.current, e.clientX, e.clientY);
     if (!coords) return;
 
     spawnRipple(e.clientX, e.clientY);
@@ -444,6 +454,7 @@ export function GuestView({ roomId }: GuestViewProps) {
 
   return (
     <div
+      ref={stageContainerRef}
       className="relative h-[100dvh] w-[100vw] overflow-hidden bg-black select-none"
       onPointerMove={resetInactivityTimer}
     >
@@ -513,7 +524,7 @@ export function GuestView({ roomId }: GuestViewProps) {
         )}
       </div>
 
-      {/* Tap to Enable Audio Overlay */}
+      {/* Tap to Enable Audio & Fullscreen Overlay */}
       {needsAudioUnlock && hasScreenStream && (
         <button
           type="button"
@@ -521,8 +532,34 @@ export function GuestView({ roomId }: GuestViewProps) {
           className="fixed left-1/2 top-1/2 z-40 flex -translate-x-1/2 -translate-y-1/2 items-center gap-2.5 rounded-full border border-white/20 bg-black/80 px-5 py-3 text-sm font-medium text-white shadow-2xl backdrop-blur-md active:scale-95"
         >
           <VolumeX className="h-4 w-4 text-amber-300" />
-          Tap to Enable Audio
+          Tap for Audio & Fullscreen
         </button>
+      )}
+
+      {/* One-Tap Phone Fullscreen Prompt (when Chrome URL bar is still visible) */}
+      {hasScreenStream && !isPhoneFullscreen && !needsAudioUnlock && !fullscreenPromptDismissed && !drawerOpen && (
+        <div
+          style={{ bottom: 'max(16px, env(safe-area-inset-bottom))' }}
+          onPointerDown={(e) => e.stopPropagation()}
+          className="fixed left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-black/75 p-1 pl-3.5 text-xs font-medium text-white shadow-xl backdrop-blur-md"
+        >
+          <button
+            type="button"
+            onClick={() => void enterPhoneFullscreen()}
+            className="flex items-center gap-2 py-1 pr-2 active:scale-95"
+          >
+            <Expand className="h-3.5 w-3.5 text-emerald-400" />
+            <span>Hide Chrome Bar (Fullscreen)</span>
+          </button>
+          <button
+            type="button"
+            aria-label="Dismiss fullscreen prompt"
+            onClick={() => setFullscreenPromptDismissed(true)}
+            className="flex h-6 w-6 items-center justify-center rounded-full text-zinc-400 hover:bg-white/10 hover:text-white"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
       )}
 
       {/* Locked Indicator Badge */}
@@ -591,6 +628,24 @@ export function GuestView({ roomId }: GuestViewProps) {
                 <Mic className="h-3.5 w-3.5" />
               )}
               <span>{!micJoined ? 'Voice' : micMuted ? 'Muted' : 'Live'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => void togglePhoneFullscreen()}
+              aria-label={isPhoneFullscreen ? 'Exit phone fullscreen' : 'Enter phone fullscreen'}
+              title={isPhoneFullscreen ? 'Exit Phone Fullscreen' : 'Phone Fullscreen'}
+              className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
+                isPhoneFullscreen
+                  ? 'bg-white/15 text-emerald-300'
+                  : 'text-zinc-200 hover:bg-white/10'
+              }`}
+            >
+              {isPhoneFullscreen ? (
+                <Minimize2 className="h-4 w-4" />
+              ) : (
+                <Expand className="h-4 w-4" />
+              )}
             </button>
 
             <button
